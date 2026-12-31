@@ -31,6 +31,7 @@ struct DeskConfig {
     bool hover_expand = true;
     int auto_collapse_ms = 350;
     bool bar_autohide = false;
+    bool sys_icons_in_bar = false;
     int open_mode = 0;
     int theme = 0;
     int sort_by = 0;
@@ -60,6 +61,8 @@ void desk_cfg_save();
 void panels_init();
 
 RulesEngine& panels_engine();
+
+void panels_reload_categories();
 
 void panels_rebuild(std::vector<DockItem> items);
 

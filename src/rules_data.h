@@ -804,7 +804,10 @@ inline const RuleCatData kSeedCats[] = {
       nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0 },
     { L"folder", L"文件夹", L"Folders", L"📁", kSeed11_EXE, 0, kSeed11_NAME, 0, kSeed11_PROD, 0,
       nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0 },
+
+    { L"sysicon", L"系统图标", L"System Icons", L"🖥️", nullptr, 0, nullptr, 0, nullptr, 0,
+      nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0 },
     { L"other", L"其他", L"Other", L"📦", kSeed12_EXE, 0, kSeed12_NAME, 0, kSeed12_PROD, 0,
       nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0 },
 };
-inline const int kSeedCatsCount = 13;
+inline const int kSeedCatsCount = 14;

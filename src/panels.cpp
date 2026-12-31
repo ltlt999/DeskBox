@@ -34,6 +34,9 @@ struct Group {
     std::wstring cid;
     std::wstring title;
     std::wstring plain;
+
+    std::wstring icon_file;
+    bool has_icon = false;
     std::vector<DockItem> items;
 };
 
@@ -105,6 +108,8 @@ int bar_padx() { return S(10); }
 int tab_h() { return S(32); }
 int tab_padx() { return S(11); }
 int tab_gap() { return S(3); }
+int tab_icon_sz() { return S(20); }
+int tab_icon_gap() { return S(4); }
 int arrow_w() { return S(28); }
 int tab_top() { return (bar_h() - tab_h()) / 2; }
 
@@ -432,6 +437,7 @@ DeskConfig DeskConfig::load() {
     c.hover_expand = gb(L"hover_expand", c.hover_expand);
     c.auto_collapse_ms = gi(L"auto_collapse_ms", c.auto_collapse_ms, 0, 5000);
     c.bar_autohide = gb(L"bar_autohide", c.bar_autohide);
+    c.sys_icons_in_bar = gb(L"sys_icons_in_bar", c.sys_icons_in_bar);
     c.open_mode = gi(L"open_mode", c.open_mode, 0, 1);
     c.theme = gi(L"theme", c.theme, 0, 1);
     c.sort_by = gi(L"sort_by", c.sort_by, 0, 2);
@@ -473,6 +479,7 @@ void DeskConfig::save() const {
     j.set(L"hover_expand", hover_expand);
     j.set(L"auto_collapse_ms", auto_collapse_ms);
     j.set(L"bar_autohide", bar_autohide);
+    j.set(L"sys_icons_in_bar", sys_icons_in_bar);
     j.set(L"open_mode", open_mode);
     j.set(L"theme", theme);
     j.set(L"sort_by", sort_by);
@@ -541,7 +548,12 @@ void layout_bar() {
     HFONT lf = font_ui(9);
     int sum = 0;
     for (int i = 0; i < n; ++i) {
-        const int lw = measure_text(lf, tab_label(g_groups[i])).Width;
+
+        const Group& gr = g_groups[i];
+        const int lw = gr.has_icon
+                           ? (tab_icon_sz() + tab_icon_gap() +
+                              measure_text(lf, gr.plain).Width)
+                           : measure_text(lf, tab_label(gr)).Width;
         int tw = lw + 2 * tab_padx();
         if (tw < S(58)) tw = S(58);
         g_bar.tab_w[i] = tw;
@@ -1245,8 +1257,19 @@ void paint_all() {
                 gd::fill_round_rect(g, rc, rr, cl_tab_bg());
             const Gdiplus::Color fg =
                 active ? cl_tab_active_fg() : (hot ? cl_text_hi() : cl_text());
-            gd::text(g, tab_label(g_groups[i]), RECT{x + tp, top, x + tw - tp, top + th}, lf, fg,
-                     0, true);
+            const Group& gr = g_groups[i];
+            if (gr.has_icon) {
+
+                const int isz = tab_icon_sz();
+                const int ix = x + tp;
+                const int iy = top + (th - isz) / 2;
+                gd::draw_icon(g, gr.icon_file, RECT{ix, iy, ix + isz, iy + isz});
+                gd::text(g, gr.plain, RECT{ix + isz + tab_icon_gap(), top, x + tw - tp, top + th}, lf,
+                         fg, 0, true);
+            } else {
+                gd::text(g, tab_label(gr), RECT{x + tp, top, x + tw - tp, top + th}, lf, fg, 0,
+                         true);
+            }
         }
         if (g_bar.overflow) {
             g.pop_clip();
@@ -1652,23 +1675,27 @@ void item_menu(int idx) {
     g_item_path = it.path;
     const std::wstring title = it.display_name.empty() ? it.name : it.display_name;
 
+    const bool virtual_item = it.kind == ItemKind::SysIcon;
+
     HMENU m = ::CreatePopupMenu();
     i18n::menu_add(m, MF_STRING | MF_GRAYED, CMD_VERSION, title.c_str());
     i18n::menu_add(m, MF_SEPARATOR, 0, nullptr);
     i18n::menu_add(m, MF_STRING, CMD_OPEN, L"打开");
-    i18n::menu_add(m, MF_STRING, CMD_REVEAL, L"打开文件位置");
-    i18n::menu_add(m, MF_SEPARATOR, 0, nullptr);
+    if (!virtual_item) {
+        i18n::menu_add(m, MF_STRING, CMD_REVEAL, L"打开文件位置");
+        i18n::menu_add(m, MF_SEPARATOR, 0, nullptr);
 
-    HMENU sub = ::CreatePopupMenu();
-    for (size_t i = 0; i < g_cats.size(); ++i) {
-        const std::wstring lab = g_cats[i].title();
-        UINT fl = MF_STRING;
-        if (g_cats[i].id == it.category) fl |= MF_CHECKED;
-        ::AppendMenuW(sub, fl, 100 + (UINT_PTR)i, lab.c_str());
+        HMENU sub = ::CreatePopupMenu();
+        for (size_t i = 0; i < g_cats.size(); ++i) {
+            const std::wstring lab = g_cats[i].title();
+            UINT fl = MF_STRING;
+            if (g_cats[i].id == it.category) fl |= MF_CHECKED;
+            ::AppendMenuW(sub, fl, 100 + (UINT_PTR)i, lab.c_str());
+        }
+        i18n::menu_add(m, MF_POPUP, (UINT_PTR)sub, L"移动到分组");
+        if (panels_engine().has_override(it.path))
+            i18n::menu_add(m, MF_STRING, CMD_RESET_CAT, L"恢复自动分类");
     }
-    i18n::menu_add(m, MF_POPUP, (UINT_PTR)sub, L"移动到分组");
-    if (panels_engine().has_override(it.path))
-        i18n::menu_add(m, MF_STRING, CMD_RESET_CAT, L"恢复自动分类");
     i18n::menu_add(m, MF_SEPARATOR, 0, nullptr);
     i18n::menu_add(m, MF_STRING, CMD_RESCAN, L"重新扫描桌面");
     i18n::menu_add(m, MF_STRING, CMD_SETTINGS, L"设置…");
@@ -1946,6 +1973,23 @@ void panels_init() {
     g_inited = true;
 }
 
+void panels_reload_categories() {
+    panels_init();
+    g_cats = load_categories();
+    g_engine = std::make_unique<RulesEngine>(g_cats);
+    logf(L"分类重载：%d 个（%ls）", (int)g_cats.size(),
+         [&]() {
+             std::wstring s;
+             for (size_t i = 0; i < g_cats.size(); ++i) {
+                 if (i) s += L"、";
+                 s += g_cats[i].id;
+                 if (g_cats[i].hidden) s += L"(隐藏)";
+             }
+             return s;
+         }()
+             .c_str());
+}
+
 RulesEngine& panels_engine() {
     panels_init();
     return *g_engine;
@@ -2009,13 +2053,19 @@ void panels_rebuild(std::vector<DockItem> items) {
 
     std::vector<Group> groups;
     for (auto& c : g_cats) {
+
+        if (c.hidden) continue;
         auto f = by_cid.find(c.id);
         if (f == by_cid.end() || f->second.empty()) continue;
-        sort_items(f->second);
+
+        const bool virtual_items = f->second[0].kind == ItemKind::SysIcon;
+        if (!virtual_items) sort_items(f->second);
         Group gr;
         gr.cid = c.id;
         gr.title = c.title();
         gr.plain = plain_of(c);
+        gr.icon_file = cat_icon_path(c.icon_file);
+        gr.has_icon = !gr.icon_file.empty() && path_exists(gr.icon_file);
         gr.items = std::move(f->second);
         groups.push_back(std::move(gr));
     }

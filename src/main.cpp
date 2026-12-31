@@ -112,19 +112,56 @@ void tray_balloon(const std::wstring& title, const std::wstring& text, DWORD ico
     ::Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+void restore_attr_hide_if_any() {
+    if (!desktop_files_hidden()) return;
+    RestoreResult r = restore_desktop_files();
+    logf(L"整理模式：桌面文件隐藏已恢复（还原 %d 个，找不到 %d，失败 %d）", r.restored, r.missing,
+         r.failed);
+}
+
+void ensure_desktop_files_hidden() {
+    if (desktop_files_hidden()) {
+        bool need = false;
+        for (const auto& p : desktop_files()) {
+            DWORD a = ::GetFileAttributesW(p.c_str());
+            if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_HIDDEN)) {
+                need = true;
+                break;
+            }
+        }
+        if (!need) return;
+    }
+    HideResult hr = hide_desktop_files(true);
+    logf(L"整理模式：桌面文件已隐藏 %d 个（跳过 %d，失败 %d），系统图标保留在桌面", hr.added,
+         hr.skipped, hr.failed);
+    if (hr.explorer_adjusted)
+        log_line(L"整理模式：资源管理器原本「显示隐藏文件」，已临时改为不显示（退出时还原）");
+    if (hr.blocked) log_line(L"整理模式：资源管理器「显示隐藏文件」未能关闭，桌面文件可能仍然可见");
+}
+
 void apply_organize(bool on) {
     DeskConfig& c = desk_cfg();
     c.organize_mode = on;
     desk_cfg_save();
     if (on) {
-        const bool hid = dh_set_native_icons_hidden(true);
-        panels_set_visible(true);
+        if (c.sys_icons_in_bar) {
+            restore_attr_hide_if_any();
+            const bool hid = dh_set_native_icons_hidden(true);
+            panels_set_visible(true);
 
-        panels_repaint_desktop_under_bar();
-        logf(L"整理模式：开启 → 原生桌面图标隐藏=%ls，整理盒 %d 个", hid ? L"是" : L"否",
-             panels_count());
+            panels_repaint_desktop_under_bar();
+            logf(L"整理模式：开启 → 原生桌面图标隐藏=%ls，整理盒 %d 个", hid ? L"是" : L"否",
+                 panels_count());
+        } else {
+            if (dh_native_hidden_by_us()) dh_set_native_icons_hidden(false);
+            ensure_desktop_files_hidden();
+            panels_set_visible(true);
+            logf(L"整理模式：开启 → 桌面文件已隐藏（系统图标保留在桌面），整理盒 %d 个",
+                 panels_count());
+        }
     } else {
-        dh_set_native_icons_hidden(false);
+        if (dh_native_hidden_by_us()) dh_set_native_icons_hidden(false);
+        restore_attr_hide_if_any();
         panels_set_visible(false);
         log_line(L"整理模式：关闭 → 恢复系统桌面图标，隐藏整理盒");
     }
@@ -156,26 +193,44 @@ void ai_maybe_auto();
 
 void rescan_desktop(const wchar_t* why) {
     const unsigned long long t0 = now_ms();
+    const DeskConfig& cfg = desk_cfg();
     auto paths = scan_desktop(true);
     std::vector<DockItem> items;
-    items.reserve(paths.size());
+    items.reserve(paths.size() + 8);
     RulesEngine& eng = panels_engine();
     for (auto& p : paths) {
         DockItem it = build_item(p);
         eng.classify(it);
         items.push_back(std::move(it));
     }
+
+    if (cfg.sys_icons_in_bar && eng.has_category(L"sysicon")) {
+        for (const auto& ic : system_icons()) {
+            DockItem it;
+            it.path = std::wstring(L"::") + ic.clsid;
+            it.name = ic.label;
+            it.display_name = ic.label;
+            it.kind = ItemKind::SysIcon;
+            it.category = L"sysicon";
+            it.match_score = 1000;
+            it.match_reason = L"系统图标";
+            items.push_back(std::move(it));
+        }
+    }
+
+    if (cfg.organize_mode && !cfg.sys_icons_in_bar) ensure_desktop_files_hidden();
     g_last_sig = desktop_signature();
+    const int n_items = (int)items.size();
     panels_rebuild(std::move(items));
     if (!panels_attached()) panels_sync_desktop_layer();
 
-    if (desk_cfg().organize_mode && dh_native_icons_visible()) {
+    if (cfg.organize_mode && cfg.sys_icons_in_bar && dh_native_icons_visible()) {
         dh_set_native_icons_hidden(true);
 
         panels_repaint_desktop_under_bar();
     }
 
-    logf(L"扫描桌面（%ls）：条目 %d 个，整理盒 %d 个，%ls，用时 %lld ms", why, (int)paths.size(),
+    logf(L"扫描桌面（%ls）：条目 %d 个，整理盒 %d 个，%ls，用时 %lld ms", why, n_items,
          panels_count(), panels_attached() ? L"桌面层挂载" : L"浮窗回退", (long long)(now_ms() - t0));
     ai_maybe_auto();
 }
@@ -425,9 +480,13 @@ LRESULT CALLBACK msg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_QUERYENDSESSION:
 
             if (dh_native_hidden_by_us()) dh_set_native_icons_hidden(false);
+            restore_attr_hide_if_any();
             return TRUE;
         case WM_ENDSESSION:
-            if (wp && dh_native_hidden_by_us()) dh_set_native_icons_hidden(false);
+            if (wp) {
+                if (dh_native_hidden_by_us()) dh_set_native_icons_hidden(false);
+                restore_attr_hide_if_any();
+            }
             return 0;
         case WM_DESTROY:
             ::PostQuitMessage(0);
@@ -506,6 +565,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         apply_organize(true);
     } else {
         dh_set_native_icons_hidden(false);
+        restore_attr_hide_if_any();
         panels_set_visible(false);
         tray_update_tip();
     }
@@ -527,12 +587,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     ::KillTimer(g_msgwnd, kTimerGpu);
     if (g_hotkey_reg) ::UnregisterHotKey(g_msgwnd, kHotkeyId);
     settings_close();
+    bool restored = false;
     if (dh_native_hidden_by_us()) {
         dh_set_native_icons_hidden(false);
-        log_line(L"退出还原：原生桌面图标已恢复");
+        restored = true;
     } else if (!dh_native_icons_visible()) {
         log_line(L"退出：原生桌面图标处于隐藏状态（非本程序所为，保持不动）");
     }
+    if (desktop_files_hidden()) {
+        restore_attr_hide_if_any();
+        restored = true;
+    }
+    if (restored) log_line(L"退出还原：原生桌面图标已恢复");
     panels_destroy_all();
     tray_remove();
     hg::shutdown();

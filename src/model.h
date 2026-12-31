@@ -5,7 +5,7 @@
 
 #include "i18n.h"
 
-enum class ItemKind { Shortcut, Url, Folder, File };
+enum class ItemKind { Shortcut, Url, Folder, File, SysIcon };
 
 struct DockItem {
     std::wstring path;
@@ -39,6 +39,8 @@ struct Category {
     std::wstring label_zh;
     std::wstring label_en;
     std::wstring emoji = L"📦";
+
+    std::wstring icon_file;
     std::vector<std::wstring> exes;
     std::vector<std::wstring> name_kw;
     std::vector<std::wstring> product_kw;

@@ -146,3 +146,7 @@ void build_default_rules_file_if_missing();
 std::vector<Category> default_categories();
 std::vector<Category> load_categories();
 bool save_categories(const std::vector<Category>& cats);
+
+void rules_reassign_deleted_category(const std::wstring& old_id);
+
+std::wstring cat_icon_path(const std::wstring& p);

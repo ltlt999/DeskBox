@@ -951,6 +951,7 @@ static Json cat_to_json(const Category& c) {
     j.set(L"label_zh", c.label_zh);
     j.set(L"label_en", c.label_en);
     j.set(L"emoji", c.emoji);
+    j.set(L"icon_file", c.icon_file);
     j.set_wstr_list(L"exes", c.exes);
     j.set_wstr_list(L"name_kw", c.name_kw);
     j.set_wstr_list(L"product_kw", c.product_kw);
@@ -985,6 +986,7 @@ std::vector<Category> load_categories() {
         c.label_zh = (lz && lz->is_str()) ? lz->as_wstr() : c.id;
         if (const Json* le = r.find(L"label_en")) c.label_en = le->as_wstr();
         if (const Json* em = r.find(L"emoji")) { std::wstring e = em->as_wstr(); if (!e.empty()) c.emoji = e; }
+        if (const Json* v = r.find(L"icon_file")) c.icon_file = v->as_wstr();
         if (const Json* v = r.find(L"exes")) c.exes = v->as_wstr_list();
         if (const Json* v = r.find(L"name_kw")) c.name_kw = v->as_wstr_list();
         if (const Json* v = r.find(L"product_kw")) c.product_kw = v->as_wstr_list();
@@ -992,6 +994,24 @@ std::vector<Category> load_categories() {
         cats.push_back(std::move(c));
     }
     if (cats.empty()) return default_categories();
+
+    bool has_sysicon = false;
+    for (auto& c : cats)
+        if (c.id == L"sysicon") has_sysicon = true;
+    if (!has_sysicon) {
+        Category sc;
+        sc.id = L"sysicon";
+        sc.label_zh = L"系统图标";
+        sc.label_en = L"System Icons";
+        sc.emoji = L"🖥️";
+        size_t pos = cats.size();
+        for (size_t i = 0; i < cats.size(); ++i)
+            if (cats[i].id == L"other") {
+                pos = i;
+                break;
+            }
+        cats.insert(cats.begin() + (ptrdiff_t)pos, std::move(sc));
+    }
     bool has_other = false;
     for (auto& c : cats)
         if (c.id == L"other") has_other = true;
@@ -1000,4 +1020,31 @@ std::vector<Category> load_categories() {
         if (!def.empty()) cats.push_back(def.back());
     }
     return cats;
+}
+
+void rules_reassign_deleted_category(const std::wstring& old_id) {
+    if (old_id.empty() || old_id == L"other") return;
+    auto patch = [&](const std::wstring& file) {
+        Json j;
+        if (!json_read_file(file, j) || !j.is_obj()) return;
+        bool changed = false;
+        for (auto& kv : j.obj) {
+            if (kv.second.is_str() && kv.second.as_wstr() == old_id) {
+                kv.second = Json::make_str(L"other");
+                changed = true;
+            }
+        }
+        if (changed) json_write_file(file, j, 2);
+    };
+    patch(overrides_file());
+    patch(ai_cache_file());
+}
+
+std::wstring cat_icon_path(const std::wstring& p) {
+    if (p.empty()) return p;
+    const bool abs_path = (p.size() >= 2 && p[1] == L':') ||
+                          (p.size() >= 2 && (p[0] == L'\\' || p[0] == L'/') &&
+                           (p[1] == L'\\' || p[1] == L'/'));
+    if (abs_path) return p;
+    return path_join(data_root(), p);
 }

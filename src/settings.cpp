@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <windowsx.h>
+#include <commdlg.h>
 
 #include <algorithm>
 #include <cmath>
@@ -82,6 +83,7 @@ enum {
     ID_AUTOSTART = 4,
     ID_HOVER_EXPAND = 5,
     ID_BAR_AUTOHIDE = 6,
+    ID_SYS_ICONS_IN_BAR = 7,
     ID_ICON = 10,
     ID_OPACITY = 11,
     ID_COLS = 12,
@@ -100,6 +102,7 @@ enum {
 
     ID_TAB_0 = 40,
     ID_TAB_1 = 41,
+    ID_TAB_2 = 42,
 
     ID_AI_ENABLED = 50,
     ID_AI_AUTO = 51,
@@ -107,9 +110,18 @@ enum {
     ID_AI_BASE = 60,
     ID_AI_KEY = 61,
     ID_AI_MODEL = 62,
+    ID_AI_KEY_EYE = 63,
     ID_AI_TEST = 70,
     ID_AI_RUN = 71,
     ID_AI_FETCH = 72,
+
+    ID_CAT_NAME = 80,
+    ID_CAT_EMOJI = 81,
+    ID_CAT_PICK = 82,
+    ID_CAT_CLEAR_ICON = 83,
+    ID_CAT_ADD = 84,
+
+    ID_CAT_ACTION_BASE = 6000,
 };
 
 struct Tab {
@@ -160,16 +172,35 @@ struct BtnRow {
     bool primary = false;
 };
 
+struct CatRow {
+    int idx = -1;
+    RECT rc{};
+    RECT ico{};
+    RECT name{};
+    RECT btn_up{};
+    RECT btn_down{};
+    RECT btn_hide{};
+    RECT btn_del{};
+};
+
 struct Layout {
     int w = 0, h = 0;
     RECT title_bar{};
     RECT close_btn{};
+    RECT ver_badge{};
+    RECT key_eye{};
     RECT hint{};
     RECT sep_bottom{};
     RECT ai_status{};
     RECT ai_list_label{};
     RECT ai_list{};
     RECT sec_interact{};
+
+    RECT cat_hint{};
+    RECT cat_list{};
+    RECT cat_form_hint{};
+    RECT cat_preview{};
+    std::vector<CatRow> cat_rows;
     std::vector<Tab> tabs;
     std::vector<ToggleRow> toggles;
     std::vector<SliderRow> sliders;
@@ -187,6 +218,7 @@ bool g_tracking = false;
 
 int g_tab = 0;
 int g_focus_id = 0;
+bool g_ai_key_show = false;
 size_t g_caret = 0;
 
 size_t g_sel_anchor = 0;
@@ -210,6 +242,34 @@ bool g_models_open = false;
 int g_models_scroll = 0;
 int g_models_hover = -1;
 const int kModelRows = 6;
+
+std::vector<Category> g_cat_list;
+int g_cat_sel = -1;
+int g_cat_scroll = 0;
+int g_cat_confirm_del = -1;
+std::wstring g_cat_orig_name;
+std::wstring g_cat_orig_emoji;
+const int kCatRows = 7;
+
+inline int cat_action_id(int idx, int act) { return ID_CAT_ACTION_BASE + idx * 8 + act; }
+inline int cat_action_idx(int id) { return (id - ID_CAT_ACTION_BASE) / 8; }
+inline int cat_action_act(int id) { return (id - ID_CAT_ACTION_BASE) % 8; }
+
+std::wstring cat_icon_dir() { return path_join(data_root(), L"cat_icons"); }
+
+void clamp_cat_scroll() {
+    const int n = (int)g_cat_list.size();
+    const int maxs = n > kCatRows ? n - kCatRows : 0;
+    if (g_cat_scroll > maxs) g_cat_scroll = maxs;
+    if (g_cat_scroll < 0) g_cat_scroll = 0;
+}
+
+void cat_ensure_visible(int idx) {
+    if (idx < 0) return;
+    if (idx < g_cat_scroll) g_cat_scroll = idx;
+    if (idx >= g_cat_scroll + kCatRows) g_cat_scroll = idx - kCatRows + 1;
+    clamp_cat_scroll();
+}
 
 const InputRow* find_input(int id) {
     for (const auto& in : g_lay.inputs)
@@ -308,6 +368,7 @@ bool toggle_state(int id) {
         case ID_AUTOSTART: return c.auto_start;
         case ID_HOVER_EXPAND: return c.hover_expand;
         case ID_BAR_AUTOHIDE: return c.bar_autohide;
+        case ID_SYS_ICONS_IN_BAR: return c.sys_icons_in_bar;
         case ID_AI_ENABLED: return c.ai_enabled;
         case ID_AI_AUTO: return c.ai_auto;
         case ID_AI_SSL: return c.ai_skip_ssl;
@@ -321,11 +382,22 @@ std::wstring* input_ref(int id) {
         case ID_AI_BASE: return &c.ai_api_base;
         case ID_AI_KEY: return &c.ai_api_key;
         case ID_AI_MODEL: return &c.ai_model;
+        case ID_CAT_NAME:
+            if (g_tab == 2 && g_cat_sel >= 0 && g_cat_sel < (int)g_cat_list.size())
+                return &g_cat_list[(size_t)g_cat_sel].label_zh;
+            return nullptr;
+        case ID_CAT_EMOJI:
+            if (g_tab == 2 && g_cat_sel >= 0 && g_cat_sel < (int)g_cat_list.size())
+                return &g_cat_list[(size_t)g_cat_sel].emoji;
+            return nullptr;
         default: return nullptr;
     }
 }
 
-bool is_input_id(int id) { return id == ID_AI_BASE || id == ID_AI_KEY || id == ID_AI_MODEL; }
+bool is_input_id(int id) {
+    return id == ID_AI_BASE || id == ID_AI_KEY || id == ID_AI_MODEL || id == ID_CAT_NAME ||
+           id == ID_CAT_EMOJI;
+}
 
 void log_input_commit(int id) {
     const DeskConfig& c = desk_cfg();
@@ -345,6 +417,39 @@ void log_input_commit(int id) {
     }
 }
 
+void cat_commit_input(int id) {
+    if (g_tab != 2 || g_cat_sel < 0 || g_cat_sel >= (int)g_cat_list.size()) return;
+    Category& c = g_cat_list[(size_t)g_cat_sel];
+    if (id == ID_CAT_NAME) {
+        std::wstring v = trim_w(c.label_zh);
+        if (v.empty()) v = g_cat_orig_name;
+        if (v.empty()) v = c.id;
+        if (v == g_cat_orig_name) {
+            c.label_zh = v;
+            return;
+        }
+        c.label_zh = v;
+        c.label_en.clear();
+        save_categories(g_cat_list);
+        panels_reload_categories();
+        ::PostMessageW(desk_msg_window(), WM_DESKBOX_RESCAN, 0, 0);
+        logf(L"设置：分类改名 %ls = %ls", c.id.c_str(), v.c_str());
+    } else if (id == ID_CAT_EMOJI) {
+        std::wstring v = trim_w(c.emoji);
+        if (v.empty()) v = g_cat_orig_emoji.empty() ? std::wstring(L"📦") : g_cat_orig_emoji;
+        if (v == g_cat_orig_emoji && c.icon_file.empty()) {
+            c.emoji = v;
+            return;
+        }
+        c.emoji = v;
+        c.icon_file.clear();
+        save_categories(g_cat_list);
+        panels_reload_categories();
+        ::PostMessageW(desk_msg_window(), WM_DESKBOX_RESCAN, 0, 0);
+        logf(L"设置：分类图标 %ls = %ls", c.id.c_str(), v.c_str());
+    }
+}
+
 void commit_focus() {
     if (!g_focus_id) return;
     const int id = g_focus_id;
@@ -352,6 +457,10 @@ void commit_focus() {
     g_sel_on = false;
     g_sel_drag = false;
     g_view = 0;
+    if (id == ID_CAT_NAME || id == ID_CAT_EMOJI) {
+        cat_commit_input(id);
+        return;
+    }
     desk_cfg_save();
     log_input_commit(id);
 }
@@ -400,26 +509,40 @@ void slider_apply(int id, int v) {
 
 void build_layout() {
     const int PAD = S(22);
-    const int W = S(540);
+
+    const int W = S(640);
     const int title_h = S(48);
     DeskConfig& c = desk_cfg();
 
     g_lay = Layout{};
     g_lay.w = W;
     g_lay.title_bar = RECT{S(10), S(8), W - S(10), title_h - S(2)};
-    g_lay.close_btn = RECT{W - PAD - S(26), (title_h - S(28)) / 2, W - PAD + S(2),
-                           (title_h - S(28)) / 2 + S(28)};
+
+    const int close_sz = S(30);
+    g_lay.close_btn = RECT{W - PAD + S(2) - close_sz, (title_h - close_sz) / 2,
+                           W - PAD + S(2), (title_h - close_sz) / 2 + close_sz};
 
     {
-        const int th = S(28), tw = S(88);
+        const std::wstring vt = std::wstring(L"v") + app_version();
+        const int vh = S(24);
+        const int vw = measure_text(font_ui(8), vt).Width + S(22);
+        const int vr = g_lay.close_btn.left - S(8);
+        g_lay.ver_badge = RECT{vr - vw, (title_h - vh) / 2, vr, (title_h - vh) / 2 + vh};
+    }
+
+    {
+        const int th = S(28);
         const int ty = (title_h - th) / 2;
         const int tx = PAD + S(150);
-        const wchar_t* names[2] = {L"常规", L"AI 归类"};
-        for (int i = 0; i < 2; ++i) {
+        const wchar_t* names[3] = {L"常规", L"AI 归类", L"分类管理"};
+        const int tws[3] = {S(88), S(88), S(92)};
+        int x = tx;
+        for (int i = 0; i < 3; ++i) {
             Tab t;
             t.id = ID_TAB_0 + i;
             t.label = names[i];
-            t.rc = RECT{tx + i * tw, ty, tx + (i + 1) * tw, ty + th};
+            t.rc = RECT{x, ty, x + tws[i], ty + th};
+            x += tws[i];
             g_lay.tabs.push_back(t);
         }
     }
@@ -445,8 +568,8 @@ void build_layout() {
             y += toggle_h;
         }
         y += S(8);
-        const int row_h = S(44);
-        const int box_h = S(32);
+        const int row_h = S(48);
+        const int box_h = S(34);
         struct IDef { int id; const wchar_t* name; const wchar_t* ph; bool pwd; };
         const IDef idefs[] = {
             {ID_AI_BASE, L"接口地址", L"https://host/v1", false},
@@ -465,6 +588,11 @@ void build_layout() {
             const int box_right = (d.id == ID_AI_MODEL) ? (W - PAD - S(88) - S(8)) : (W - PAD);
             r.box = RECT{PAD + label_w + S(10), by, box_right, by + box_h};
             g_lay.inputs.push_back(r);
+            if (d.id == ID_AI_KEY) {
+
+                g_lay.key_eye = RECT{r.box.right - S(58), r.box.top + S(5), r.box.right - S(5),
+                                     r.box.bottom - S(5)};
+            }
             if (d.id == ID_AI_MODEL) {
                 BtnRow b;
                 b.id = ID_AI_FETCH;
@@ -507,6 +635,110 @@ void build_layout() {
         return;
     }
 
+    if (g_tab == 2) {
+        int y = title_h + S(6);
+        const int sec_h = S(24);
+        y += sec_h;
+        g_lay.cat_hint = RECT{PAD + S(8), y, W - PAD - S(8), y + S(18)};
+        y += S(22);
+
+        const int list_pad = S(4);
+        const int row_h = S(46);
+        g_lay.cat_list = RECT{PAD + S(8), y, W - PAD - S(8), y + 2 * list_pad + kCatRows * row_h};
+        y += (g_lay.cat_list.bottom - g_lay.cat_list.top) + S(10);
+
+        const int form_row1 = S(40);
+        const int form_row2 = S(44);
+        const int box_h = S(30);
+        const int x0 = PAD + S(8);
+        const int x1 = W - PAD - S(8);
+        if (g_cat_sel >= 0 && g_cat_sel < (int)g_cat_list.size()) {
+            const int by1 = y + (form_row1 - box_h) / 2;
+            InputRow r1;
+            r1.id = ID_CAT_NAME;
+            r1.name = L"名称";
+            r1.placeholder = L"分类名称（显示在顶栏页签上）";
+            r1.label = RECT{x0, y, x0 + S(48), y + form_row1};
+            r1.box = RECT{x0 + S(54), by1, x1, by1 + box_h};
+            g_lay.inputs.push_back(r1);
+
+            const int y2 = y + form_row1;
+            const int by2 = y2 + (form_row2 - box_h) / 2;
+            InputRow r2;
+            r2.id = ID_CAT_EMOJI;
+            r2.name = L"Emoji";
+            r2.placeholder = L"📦";
+            r2.label = RECT{x0, y2, x0 + S(48), y2 + form_row2};
+            r2.box = RECT{x0 + S(54), by2, x0 + S(54) + S(78), by2 + box_h};
+            g_lay.inputs.push_back(r2);
+
+            auto add_form_btn = [&](int id, const std::wstring& label, int bx, int bw) {
+                BtnRow b;
+                b.id = id;
+                b.label = label;
+                b.primary = false;
+                b.rc = RECT{bx, by2, bx + bw, by2 + box_h};
+                g_lay.btns.push_back(b);
+            };
+            add_form_btn(ID_CAT_PICK, L"选择图片…", r2.box.right + S(8), S(96));
+            add_form_btn(ID_CAT_CLEAR_ICON, L"改用 Emoji", r2.box.right + S(8) + S(96) + S(6),
+                         S(88));
+
+            g_lay.cat_preview = RECT{x1 - S(40), y2 + (form_row2 - S(40)) / 2, x1,
+                                     y2 + (form_row2 - S(40)) / 2 + S(40)};
+        } else {
+            g_lay.cat_form_hint = RECT{x0, y, x1, y + form_row1 + form_row2};
+        }
+        y += form_row1 + form_row2 + S(6);
+
+        g_lay.sep_bottom = RECT{PAD, y, W - PAD, y + 1};
+        y += S(14);
+        const int bh = S(36);
+        const int by = y;
+        auto add_cat_btn = [&](int id, const std::wstring& label, int bx, int bw, bool primary) {
+            BtnRow b;
+            b.id = id;
+            b.label = label;
+            b.primary = primary;
+            b.rc = RECT{bx, by, bx + bw, by + bh};
+            g_lay.btns.push_back(b);
+        };
+        add_cat_btn(ID_CAT_ADD, L"新增分类", PAD, S(108), false);
+        add_cat_btn(ID_DONE, L"完成", W - PAD - S(96), S(96), true);
+        y += bh + S(20);
+        g_lay.h = y;
+
+        const int n = (int)g_cat_list.size();
+        clamp_cat_scroll();
+        const int scrolling = n > kCatRows;
+        const int rx1 = g_lay.cat_list.right - list_pad - (scrolling ? S(8) : 0);
+        for (int k = 0; k < kCatRows; ++k) {
+            const int i = g_cat_scroll + k;
+            if (i >= n) break;
+            CatRow cr;
+            cr.idx = i;
+            const int ry = g_lay.cat_list.top + list_pad + k * row_h;
+            cr.rc = RECT{g_lay.cat_list.left + list_pad, ry, rx1, ry + row_h - S(2)};
+            const int isz = S(30);
+            const int iy = cr.rc.top + ((cr.rc.bottom - cr.rc.top) - isz) / 2;
+            cr.ico = RECT{cr.rc.left + S(8), iy, cr.rc.left + S(8) + isz, iy + isz};
+            const int bhh = S(26);
+            const int bt = cr.rc.top + ((cr.rc.bottom - cr.rc.top) - bhh) / 2;
+            const int gap = S(4);
+            int bx = cr.rc.right - S(6);
+            cr.btn_del = RECT{bx - S(52), bt, bx, bt + bhh};
+            bx -= S(52) + gap;
+            cr.btn_hide = RECT{bx - S(46), bt, bx, bt + bhh};
+            bx -= S(46) + gap;
+            cr.btn_down = RECT{bx - S(28), bt, bx, bt + bhh};
+            bx -= S(28) + gap;
+            cr.btn_up = RECT{bx - S(28), bt, bx, bt + bhh};
+            cr.name = RECT{cr.ico.right + S(8), cr.rc.top, cr.btn_up.left - S(6), cr.rc.bottom};
+            g_lay.cat_rows.push_back(cr);
+        }
+        return;
+    }
+
     int y = title_h + S(6);
     const int sec_h = S(24);
     const int label_w = S(112);
@@ -518,11 +750,12 @@ void build_layout() {
     const int toggle_h = S(38);
     struct TDef { int id; const wchar_t* label; };
     const TDef tdefs[] = {
-        {ID_ORGANIZE, L"启用整理模式（隐藏系统桌面图标，桌面只显示顶部整理栏）"},
+        {ID_ORGANIZE, L"启用整理模式（文件收进顶部整理栏，不移动、不删除）"},
         {ID_HOTKEY, L"全局热键 Ctrl+Alt+D 切换整理模式"},
         {ID_AUTOSTART, L"开机自动启动"},
         {ID_HOVER_EXPAND, L"悬停展开（鼠标指向页签即展开，移开自动收起）"},
         {ID_BAR_AUTOHIDE, L"贴边隐藏（导航栏收在屏幕顶部，鼠标移到顶端才滑出）"},
+        {ID_SYS_ICONS_IN_BAR, L"系统图标收入顶栏（此电脑 / 回收站等收进顶栏，桌面不再显示）"},
     };
     for (const auto& t : tdefs) {
         ToggleRow r;
@@ -629,6 +862,9 @@ int hit_at(POINT pt) {
     if (in_rect(g_lay.close_btn, pt)) return ID_CLOSE;
     for (const auto& tb : g_lay.tabs)
         if (in_rect(tb.rc, pt)) return tb.id;
+
+    if (g_tab == 1 && g_lay.key_eye.right > g_lay.key_eye.left && in_rect(g_lay.key_eye, pt))
+        return ID_AI_KEY_EYE;
     for (const auto& b : g_lay.btns)
         if (in_rect(b.rc, pt)) return b.id;
     for (const auto& t : g_lay.toggles)
@@ -645,6 +881,16 @@ int hit_at(POINT pt) {
         t.top -= S(10);
         t.bottom += S(10);
         if (in_rect(t, pt)) return s.id;
+    }
+
+    if (g_tab == 2) {
+        for (const auto& cr : g_lay.cat_rows) {
+            if (in_rect(cr.btn_up, pt)) return cat_action_id(cr.idx, 1);
+            if (in_rect(cr.btn_down, pt)) return cat_action_id(cr.idx, 2);
+            if (in_rect(cr.btn_hide, pt)) return cat_action_id(cr.idx, 3);
+            if (in_rect(cr.btn_del, pt)) return cat_action_id(cr.idx, 4);
+            if (in_rect(cr.rc, pt)) return cat_action_id(cr.idx, 0);
+        }
     }
     if (in_rect(g_lay.title_bar, pt)) return ID_TITLE;
     return ID_NONE;
@@ -788,16 +1034,23 @@ void draw_buttons(gd::UiGfx& g, const Skin& sk) {
 }
 
 std::wstring input_shown(const InputRow& in, const std::wstring& val) {
-    return in.password ? std::wstring(val.size(), L'\u25cf') : val;
+
+    if (in.password && !(in.id == ID_AI_KEY && g_ai_key_show))
+        return std::wstring(val.size(), L'\u25cf');
+    return val;
 }
 
 int input_text_w(const std::wstring& s) {
     return s.empty() ? 0 : measure_text(font_ui(9), s).Width;
 }
 
+int input_padx() { return S(12); }
+
 int input_maxw(const InputRow& in) {
-    const int padx = S(10);
-    const int w = (in.box.right - padx) - (in.box.left + padx) - S(3);
+    const int padx = input_padx();
+
+    const int right = in.box.right - padx - (in.id == ID_AI_KEY ? S(50) : 0);
+    const int w = right - (in.box.left + padx) - S(3);
     return w > 0 ? w : 0;
 }
 
@@ -832,7 +1085,7 @@ void input_ensure_view(const InputRow& in, const std::wstring& shown) {
 }
 
 size_t input_hit_index(const InputRow& in, const std::wstring& shown, int x) {
-    const int tx = in.box.left + S(10);
+    const int tx = in.box.left + input_padx();
     const size_t n = shown.size();
     const size_t vs = g_view <= n ? g_view : 0;
     if (x <= tx) return vs;
@@ -887,21 +1140,33 @@ void draw_input_row(gd::UiGfx& g, const InputRow& in, const Skin& sk) {
 
     gd::text(g, in.name, in.label, font_ui(9), sk.text, 0, true);
 
-    const int r = S(8);
-    Gdiplus::Color bg = light ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(26, 8, 10, 16);
+    const int r = S(10);
+    if (focused) {
+        RECT glow{in.box.left - S(2), in.box.top - S(2), in.box.right + S(2), in.box.bottom + S(2)};
+        gd::stroke_round_rect(g, glow, (float)(r + S(2)), Gdiplus::Color(52, 61, 125, 255),
+                              (float)S(3));
+    }
+    Gdiplus::Color bg = light ? Gdiplus::Color(255, 255, 255, 255)
+                              : (hot || focused ? Gdiplus::Color(255, 38, 43, 58)
+                                                : Gdiplus::Color(255, 32, 36, 49));
+    Gdiplus::Color border =
+        focused ? sk.accent
+                : (hot ? (light ? Gdiplus::Color(120, 61, 125, 255)
+                                : Gdiplus::Color(140, 61, 125, 255))
+                       : (light ? Gdiplus::Color(40, 20, 24, 34)
+                                : Gdiplus::Color(54, 255, 255, 255)));
     gd::fill_round_rect(g, in.box, (float)r, bg);
-    gd::stroke_round_rect(g, in.box, (float)r,
-                          focused ? sk.accent : (hot ? sk.accent_hover : sk.seg_border),
-                          focused ? 1.5f : 1.0f);
+    gd::stroke_round_rect(g, in.box, (float)r, border, focused ? 1.6f : 1.0f);
 
     const std::wstring shown = input_shown(in, val);
-    const int padx = S(10);
+    const int padx = input_padx();
     RECT tr{in.box.left + padx, in.box.top, in.box.right - padx, in.box.bottom};
     const int maxw = input_maxw(in);
     if (focused) input_ensure_view(in, shown);
 
     if (shown.empty()) {
-        gd::text(g, fit_text(9, in.placeholder, tr.right - tr.left), tr, font_ui(9), sk.hint, 0, true);
+        gd::text(g, fit_text(9, in.placeholder, maxw), RECT{tr.left, tr.top, tr.left + maxw, tr.bottom},
+                 font_ui(9), sk.hint, 0, true);
     } else {
         const size_t vs = focused && g_view <= shown.size() ? g_view : 0;
         const std::wstring vis = shown.substr(vs);
@@ -931,6 +1196,24 @@ void draw_input_row(gd::UiGfx& g, const InputRow& in, const Skin& sk) {
         if (cx < tr.left) cx = tr.left;
         gd::fill_rect(g, RECT{cx, in.box.top + S(7), cx + S(2), in.box.bottom - S(7)}, sk.accent);
     }
+}
+
+void draw_key_eye(gd::UiGfx& g, const Skin& sk) {
+    const RECT r = g_lay.key_eye;
+    if (r.right <= r.left) return;
+    const bool light = (desk_cfg().theme == 1);
+    const bool hot = (g_hover == ID_AI_KEY_EYE);
+    Gdiplus::Color bg;
+    if (g_ai_key_show) {
+        bg = light ? Gdiplus::Color(26, 61, 125, 255) : Gdiplus::Color(52, 61, 125, 255);
+    } else {
+        bg = hot ? sk.btn_hover : sk.btn_bg;
+    }
+    const float rr = (float)S(7);
+    gd::fill_round_rect(g, r, rr, bg);
+    if (!g_ai_key_show) gd::stroke_round_rect(g, r, rr, sk.btn_border, 1.0f);
+    gd::text(g, g_ai_key_show ? L"隐藏" : L"显示", r, font_ui(8, g_ai_key_show),
+             g_ai_key_show ? sk.accent : (hot ? sk.text : sk.dim), 1, true);
 }
 
 void draw_ai_status(gd::UiGfx& g, const Skin& sk) {
@@ -1138,6 +1421,82 @@ void select_model(int idx) {
     render();
 }
 
+bool cat_icon_image_ok(const Category& c) {
+    return !c.icon_file.empty() && path_exists(cat_icon_path(c.icon_file));
+}
+
+bool cat_can_delete(const Category& c) { return c.id != L"other" && c.id != L"sysicon"; }
+
+void draw_cat_list(gd::UiGfx& g, const Skin& sk) {
+    const bool light = (desk_cfg().theme == 1);
+    const int n = (int)g_cat_list.size();
+    const RECT rc = g_lay.cat_list;
+    gd::fill_round_rect(g, rc, (float)S(10),
+                        light ? Gdiplus::Color(255, 255, 255, 255)
+                              : Gdiplus::Color(26, 8, 10, 16));
+    gd::stroke_round_rect(g, rc, (float)S(10), sk.seg_border, 1.0f);
+    if (n == 0) {
+        gd::text(g, L"暂无分类", rc, font_ui(8), sk.hint, 1, true);
+        return;
+    }
+    auto small_btn = [&](const RECT& r, const std::wstring& label, bool hot, bool disabled,
+                         bool danger) {
+        if (danger)
+            gd::fill_round_rect(g, r, (float)S(6), Gdiplus::Color(255, 198, 60, 60));
+        else if (hot && !disabled)
+            gd::fill_round_rect(g, r, (float)S(6), sk.btn_hover);
+        const Gdiplus::Color fg = disabled ? sk.hint
+                                           : (danger ? Gdiplus::Color(255, 255, 255, 255)
+                                                     : sk.text);
+        gd::text(g, label, r, font_ui(8), fg, 1, true);
+    };
+    for (const auto& cr : g_lay.cat_rows) {
+        if (cr.idx < 0 || cr.idx >= n) continue;
+        const Category& c = g_cat_list[(size_t)cr.idx];
+        const bool sel = (cr.idx == g_cat_sel);
+        if (sel)
+            gd::fill_round_rect(g, cr.rc, (float)S(8),
+                                light ? Gdiplus::Color(26, 61, 125, 255)
+                                      : Gdiplus::Color(40, 61, 125, 255));
+        else if (g_hover == cat_action_id(cr.idx, 0))
+            gd::fill_round_rect(g, cr.rc, (float)S(8), sk.row_hover);
+
+        if (cat_icon_image_ok(c)) {
+            gd::draw_icon(g, cat_icon_path(c.icon_file), cr.ico);
+        } else {
+            gd::text(g, c.emoji, cr.ico, font_icon(S(18)), sk.text, 1, true);
+        }
+
+        std::wstring nm = c.label_zh.empty() ? c.id : c.label_zh;
+        if (c.hidden) nm += L"（已隐藏）";
+        gd::text(g, fit_text(9, nm, cr.name.right - cr.name.left), cr.name, font_ui(9, sel),
+                 c.hidden ? sk.dim : sk.text, 0, true);
+
+        const bool up_dis = (cr.idx == 0);
+        const bool dn_dis = (cr.idx == n - 1);
+        small_btn(cr.btn_up, L"↑", g_hover == cat_action_id(cr.idx, 1), up_dis, false);
+        small_btn(cr.btn_down, L"↓", g_hover == cat_action_id(cr.idx, 2), dn_dis, false);
+        small_btn(cr.btn_hide, c.hidden ? L"显示" : L"隐藏",
+                  g_hover == cat_action_id(cr.idx, 3), false, false);
+        const bool del_dis = !cat_can_delete(c);
+        const bool confirming = (g_cat_confirm_del == cr.idx) && !del_dis;
+        small_btn(cr.btn_del, confirming ? L"确认删" : L"删除",
+                  g_hover == cat_action_id(cr.idx, 4), del_dis, confirming);
+    }
+    if (n > kCatRows) {
+        const int track_h = rc.bottom - rc.top - S(10);
+        const int ty = rc.top + S(5);
+        RECT tr{rc.right - S(8), ty, rc.right - S(5), ty + track_h};
+        gd::fill_round_rect(g, tr, (float)S(2), sk.track);
+        int th = track_h * kCatRows / n;
+        if (th < S(14)) th = S(14);
+        const int maxs = n - kCatRows;
+        const int off = maxs > 0 ? (track_h - th) * g_cat_scroll / maxs : 0;
+        RECT tb{tr.left, tr.top + off, tr.right, tr.top + off + th};
+        gd::fill_round_rect(g, tb, (float)S(2), sk.accent);
+    }
+}
+
 void render() {
     if (!g_hwnd || g_lay.w <= 0 || g_lay.h <= 0) return;
     gd::Canvas cv;
@@ -1154,15 +1513,24 @@ void render() {
     gd::fill_round_rect(g, RECT{0, 0, W, H}, (float)R, sk.bg);
     gd::stroke_round_rect(g, RECT{0, 0, W - 1, H - 1}, (float)R, sk.border, 1.0f);
 
-    gd::text(g, L"DeskBox 设置", RECT{PAD, 0, W - PAD - S(80), S(48)}, font_ui(11, true), sk.text, 0, true);
-    gd::text(g, std::wstring(L"v") + app_version(), RECT{W - PAD - S(150), 0, W - PAD - S(36), S(48)},
-             font_ui(8), sk.dim, 2, true);
-    if (g_hover == ID_CLOSE) {
-        gd::fill_round_rect(g, g_lay.close_btn, (float)S(8),
-                            desk_cfg().theme == 1 ? Gdiplus::Color(24, 0, 0, 0)
-                                                  : Gdiplus::Color(36, 255, 255, 255));
+    {
+        const int title_h = S(48);
+        const int title_r = g_lay.tabs.empty() ? W - PAD : g_lay.tabs.front().rc.left - S(10);
+        gd::text(g, L"DeskBox 设置", RECT{PAD, 0, title_r, title_h}, font_ui(11, true), sk.text, 0, true);
+
+        const float vr = (float)((g_lay.ver_badge.bottom - g_lay.ver_badge.top) / 2);
+        gd::fill_round_rect(g, g_lay.ver_badge, vr, sk.seg_bg);
+        gd::stroke_round_rect(g, g_lay.ver_badge, vr, sk.seg_border, 1.0f);
+        gd::text(g, std::wstring(L"v") + app_version(), g_lay.ver_badge, font_ui(8), sk.dim, 1, true);
+
+        const bool hot_close = (g_hover == ID_CLOSE);
+        if (hot_close)
+            gd::fill_round_rect(g, g_lay.close_btn, (float)S(9),
+                                desk_cfg().theme == 1 ? Gdiplus::Color(26, 0, 0, 0)
+                                                      : Gdiplus::Color(44, 255, 255, 255));
+        gd::text(g, L"\u2715", g_lay.close_btn, font_ui(10, hot_close),
+                 hot_close ? sk.text : sk.dim, 1, true);
     }
-    gd::text(g, L"\u2715", g_lay.close_btn, font_ui(10), sk.dim, 1, true);
     draw_tabs(g, sk);
     gd::fill_rect(g, RECT{PAD, S(48), W - PAD, S(48) + 1}, sk.sep);
 
@@ -1171,11 +1539,45 @@ void render() {
                  font_ui(8, true), sk.dim, 0, true);
         for (const auto& t : g_lay.toggles) draw_toggle(g, t, sk);
         for (const auto& in : g_lay.inputs) draw_input_row(g, in, sk);
+        draw_key_eye(g, sk);
         draw_ai_status(g, sk);
         draw_ai_list(g, sk);
         gd::fill_rect(g, g_lay.sep_bottom, sk.sep);
         draw_buttons(g, sk);
         draw_models_dropdown(g, sk);
+        g.end_frame();
+        ::round_corners_alpha(cv.bits, W, H, W, R);
+        if (!gd::present_canvas(g_hwnd, cv, W, H)) gd::present(g_hwnd, W, H, cv.bits);
+        return;
+    }
+
+    if (g_tab == 2) {
+        gd::text(g, L"分类管理", RECT{PAD + S(8), S(48) + S(6), W - PAD, S(48) + S(6) + S(24)},
+                 font_ui(8, true), sk.dim, 0, true);
+        gd::text(g, L"点一行选中即可改名 / 换图标 · ↑↓ 调页签顺序 · 隐藏 = 页签收起 · 删除后条目回到「其他」",
+                 g_lay.cat_hint, font_ui(7), sk.hint, 0, true);
+        draw_cat_list(g, sk);
+        for (const auto& in : g_lay.inputs) draw_input_row(g, in, sk);
+        if (g_lay.cat_form_hint.bottom > g_lay.cat_form_hint.top) {
+            gd::text(g, L"点击上面一行分类，可编辑名称、Emoji 或选择图片图标；新增分类后可立即改名。",
+                     g_lay.cat_form_hint, font_ui(8), sk.hint, 0, true);
+        }
+
+        if (g_cat_sel >= 0 && g_cat_sel < (int)g_cat_list.size() &&
+            g_lay.cat_preview.right > g_lay.cat_preview.left) {
+            const Category& c = g_cat_list[(size_t)g_cat_sel];
+            const RECT pv = g_lay.cat_preview;
+            gd::fill_round_rect(g, pv, (float)S(8), sk.btn_bg);
+            gd::stroke_round_rect(g, pv, (float)S(8), sk.btn_border, 1.0f);
+            const RECT in{pv.left + S(5), pv.top + S(5), pv.right - S(5), pv.bottom - S(5)};
+            if (cat_icon_image_ok(c)) {
+                gd::draw_icon(g, cat_icon_path(c.icon_file), in);
+            } else {
+                gd::text(g, c.emoji, in, font_icon(S(18)), sk.text, 1, true);
+            }
+        }
+        gd::fill_rect(g, g_lay.sep_bottom, sk.sep);
+        draw_buttons(g, sk);
         g.end_frame();
         ::round_corners_alpha(cv.bits, W, H, W, R);
         if (!gd::present_canvas(g_hwnd, cv, W, H)) gd::present(g_hwnd, W, H, cv.bits);
@@ -1197,10 +1599,10 @@ void render() {
     for (const auto& sr : g_lay.segrows) draw_seg_row(g, sr, sk);
 
     const int hl = measure_text(font_ui(8), L"国").Height + S(2);
-    gd::text(g, L"整理模式下桌面只显示顶部整理栏，Win+D / 显示桌面与原生桌面同步。",
+    gd::text(g, L"整理模式隐藏桌面文件（不移动、不改名、不删除），与 Win+D 原生同步。",
              RECT{g_lay.hint.left, g_lay.hint.top, g_lay.hint.right, g_lay.hint.top + hl}, font_ui(8), sk.hint,
              0, true);
-    gd::text(g, L"关闭整理模式会恢复系统桌面图标（桌面文件本身从不移动、不改名、不删除）。",
+    gd::text(g, L"系统图标默认留在桌面原位；开启「系统图标收入顶栏」后收进顶栏分类。",
              RECT{g_lay.hint.left, g_lay.hint.top + hl + S(2), g_lay.hint.right,
                   g_lay.hint.top + 2 * hl + S(2)},
              font_ui(8), sk.hint, 0, true);
@@ -1249,6 +1651,14 @@ void act_toggle(int id) {
             desk_cfg_save();
             logf(L"设置：贴边隐藏 = %d", c.bar_autohide ? 1 : 0);
             panels_apply_appearance();
+            break;
+        case ID_SYS_ICONS_IN_BAR:
+            c.sys_icons_in_bar = !c.sys_icons_in_bar;
+            desk_cfg_save();
+            logf(L"设置：系统图标收入顶栏 = %d", c.sys_icons_in_bar ? 1 : 0);
+            if (c.organize_mode)
+                ::PostMessageW(desk_msg_window(), WM_DESKBOX_ORGANIZE, c.organize_mode ? 1 : 0, 0);
+            ::PostMessageW(desk_msg_window(), WM_DESKBOX_RESCAN, 0, 0);
             break;
         case ID_AI_ENABLED:
             c.ai_enabled = !c.ai_enabled;
@@ -1299,6 +1709,188 @@ void act_seg(int id) {
         logf(L"设置：打开方式 = %ls", m == 1 ? L"单击打开" : L"双击打开");
         render();
     }
+}
+
+void cat_save_apply(const std::wstring& logmsg) {
+    save_categories(g_cat_list);
+    panels_reload_categories();
+    ::PostMessageW(desk_msg_window(), WM_DESKBOX_RESCAN, 0, 0);
+    if (!logmsg.empty()) log_line(logmsg);
+}
+
+std::wstring cat_new_id() {
+    for (int k = 1;; ++k) {
+        const std::wstring id = L"user_" + itow_(k);
+        bool used = false;
+        for (const auto& c : g_cat_list)
+            if (c.id == id) {
+                used = true;
+                break;
+            }
+        if (!used) return id;
+    }
+}
+
+std::wstring cat_new_label() {
+    for (int k = 1;; ++k) {
+        const std::wstring nm = (k == 1) ? std::wstring(L"新分类") : (L"新分类 " + itow_(k));
+        bool used = false;
+        for (const auto& c : g_cat_list)
+            if (c.label_zh == nm) {
+                used = true;
+                break;
+            }
+        if (!used) return nm;
+    }
+}
+
+void act_category(int idx, int act) {
+    if (g_tab != 2 || idx < 0 || idx >= (int)g_cat_list.size()) return;
+    if (act != 4) g_cat_confirm_del = -1;
+    if (act == 0) {
+        if (g_cat_sel == idx) return;
+        g_cat_sel = idx;
+        cat_ensure_visible(idx);
+        build_layout();
+        logf(L"设置：分类选中 %ls", g_cat_list[(size_t)idx].id.c_str());
+        render();
+        return;
+    }
+    if (act == 1) {
+        if (idx == 0) return;
+        std::swap(g_cat_list[(size_t)idx], g_cat_list[(size_t)(idx - 1)]);
+        if (g_cat_sel == idx) g_cat_sel = idx - 1;
+        else if (g_cat_sel == idx - 1) g_cat_sel = idx;
+        cat_ensure_visible(idx - 1);
+        build_layout();
+        const std::wstring id = g_cat_list[(size_t)(idx - 1)].id;
+        cat_save_apply(L"设置：分类上移 " + id + L"（第 " + itow_(idx) + L" 位）");
+        render();
+        return;
+    }
+    if (act == 2) {
+        if (idx + 1 >= (int)g_cat_list.size()) return;
+        std::swap(g_cat_list[(size_t)idx], g_cat_list[(size_t)(idx + 1)]);
+        if (g_cat_sel == idx) g_cat_sel = idx + 1;
+        else if (g_cat_sel == idx + 1) g_cat_sel = idx;
+        cat_ensure_visible(idx + 1);
+        build_layout();
+        const std::wstring id = g_cat_list[(size_t)(idx + 1)].id;
+        cat_save_apply(L"设置：分类下移 " + id + L"（第 " + itow_(idx + 2) + L" 位）");
+        render();
+        return;
+    }
+    if (act == 3) {
+        Category& c = g_cat_list[(size_t)idx];
+        c.hidden = !c.hidden;
+        const std::wstring id = c.id;
+        cat_save_apply(L"设置：分类隐藏 " + id + L" = " + (c.hidden ? L"1" : L"0"));
+        render();
+        return;
+    }
+    if (act == 4) {
+        const std::wstring id = g_cat_list[(size_t)idx].id;
+        if (!cat_can_delete(g_cat_list[(size_t)idx])) {
+            logf(L"设置：分类 %ls 不可删除（保留分类）", id.c_str());
+            render();
+            return;
+        }
+        if (g_cat_confirm_del != idx) {
+            g_cat_confirm_del = idx;
+            logf(L"设置：分类删除待确认 %ls", id.c_str());
+            render();
+            return;
+        }
+        g_cat_confirm_del = -1;
+        g_cat_list.erase(g_cat_list.begin() + (ptrdiff_t)idx);
+        rules_reassign_deleted_category(id);
+        if (g_cat_sel == idx) g_cat_sel = -1;
+        else if (g_cat_sel > idx) --g_cat_sel;
+        clamp_cat_scroll();
+        build_layout();
+        cat_save_apply(L"设置：分类删除 " + id + L"（条目回到「其他」）");
+        render();
+        return;
+    }
+}
+
+void act_cat_add() {
+    if (g_tab != 2) return;
+    Category c;
+    c.id = cat_new_id();
+    c.label_zh = cat_new_label();
+    c.emoji = L"🏷️";
+    int pos = (int)g_cat_list.size();
+    for (size_t i = 0; i < g_cat_list.size(); ++i)
+        if (g_cat_list[i].id == L"other") {
+            pos = (int)i;
+            break;
+        }
+    g_cat_list.insert(g_cat_list.begin() + pos, std::move(c));
+    g_cat_sel = pos;
+    g_cat_confirm_del = -1;
+    cat_ensure_visible(pos);
+    logf(L"设置：分类新增 %ls = %ls", g_cat_list[(size_t)pos].id.c_str(),
+         g_cat_list[(size_t)pos].label_zh.c_str());
+
+    build_layout();
+    g_focus_id = ID_CAT_NAME;
+    g_caret = g_cat_list[(size_t)pos].label_zh.size();
+    g_sel_anchor = g_caret;
+    g_sel_on = false;
+    g_view = 0;
+    g_sel_drag = false;
+    g_cat_orig_name = g_cat_list[(size_t)pos].label_zh;
+    g_cat_orig_emoji = g_cat_list[(size_t)pos].emoji;
+    ::SetFocus(g_hwnd);
+    cat_save_apply(L"");
+    render();
+}
+
+void cat_pick_image() {
+    if (g_tab != 2 || g_cat_sel < 0 || g_cat_sel >= (int)g_cat_list.size()) return;
+    wchar_t file[MAX_PATH] = {};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter =
+        L"图片图标 (*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.webp)\0*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.webp\0"
+        L"所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"选择分类图标";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (!::GetOpenFileNameW(&ofn)) return;
+    const std::wstring src = file;
+    const std::wstring dir = cat_icon_dir();
+    ::CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring ext = path_ext_lower(src);
+    if (ext.empty()) ext = L".png";
+    const std::wstring id = g_cat_list[(size_t)g_cat_sel].id;
+
+    const std::wstring fname = id + L"_" + std::to_wstring((unsigned long long)::GetTickCount64()) + ext;
+    const std::wstring dst = path_join(dir, fname);
+    if (!::CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+        logf(L"设置：分类图标复制失败 %ls → %ls", src.c_str(), dst.c_str());
+        render();
+        return;
+    }
+    Category& c = g_cat_list[(size_t)g_cat_sel];
+    c.icon_file = path_join(L"cat_icons", fname);
+    g_cat_orig_emoji = c.emoji;
+    build_layout();
+    cat_save_apply(L"设置：分类图标 " + c.id + L" = 图片 " + path_base(dst));
+    render();
+}
+
+void cat_clear_icon() {
+    if (g_tab != 2 || g_cat_sel < 0 || g_cat_sel >= (int)g_cat_list.size()) return;
+    Category& c = g_cat_list[(size_t)g_cat_sel];
+    if (c.icon_file.empty()) return;
+    c.icon_file.clear();
+    build_layout();
+    cat_save_apply(L"设置：分类图标 " + c.id + L" = emoji");
+    render();
 }
 
 void act_button(int id) {
@@ -1352,6 +1944,21 @@ void act_button(int id) {
             logf(L"AI 获取模型：开始（接口 %ls）", base.c_str());
             break;
         }
+        case ID_CAT_ADD:
+            if (g_tab == 2) act_cat_add();
+            break;
+        case ID_CAT_PICK:
+            if (g_tab == 2) {
+                if (g_focus_id) commit_focus();
+                cat_pick_image();
+            }
+            break;
+        case ID_CAT_CLEAR_ICON:
+            if (g_tab == 2) {
+                if (g_focus_id) commit_focus();
+                cat_clear_icon();
+            }
+            break;
         case ID_DONE:
             commit_focus();
             ::DestroyWindow(g_hwnd);
@@ -1366,6 +1973,7 @@ void switch_tab(int t) {
     if (t == g_tab) return;
     commit_focus();
     g_tab = t;
+    if (t != 1) g_ai_key_show = false;
     g_hover = ID_NONE;
     g_drag = 0;
     g_press = 0;
@@ -1373,13 +1981,23 @@ void switch_tab(int t) {
     g_models_hover = -1;
     g_unk_hover = -1;
     g_unk_scroll = 0;
+    if (t == 2) {
+
+        g_cat_list = panels_engine().categories();
+        g_cat_sel = -1;
+        g_cat_scroll = 0;
+        g_cat_confirm_del = -1;
+        g_cat_orig_name.clear();
+        g_cat_orig_emoji.clear();
+    }
     build_layout();
     if (g_hwnd && ::IsWindow(g_hwnd)) {
         ::SetWindowPos(g_hwnd, nullptr, 0, 0, g_lay.w, g_lay.h,
                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
     g_last_snap.clear();
-    logf(L"设置窗口：切换到「%ls」页", t == 1 ? L"AI 归类" : L"常规");
+    const wchar_t* page = t == 1 ? L"AI 归类" : (t == 2 ? L"分类管理" : L"常规");
+    logf(L"设置窗口：切换到「%ls」页", page);
     render();
 }
 
@@ -1563,10 +2181,39 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
             }
+            if (g_tab == 2) {
+
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                ::ScreenToClient(hwnd, &pt);
+                if (in_rect(g_lay.cat_list, pt)) {
+                    int step = -((int)GET_WHEEL_DELTA_WPARAM(wp) / 120);
+                    if (step == 0) step = (GET_WHEEL_DELTA_WPARAM(wp) > 0) ? 1 : -1;
+                    const int old = g_cat_scroll;
+                    g_cat_scroll += step * 2;
+                    clamp_cat_scroll();
+                    if (g_cat_scroll != old) {
+                        build_layout();
+                        render();
+                    }
+                    return 0;
+                }
+            }
             break;
         }
         case WM_LBUTTONDOWN: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+
+            if (g_tab == 1 && g_lay.key_eye.right > g_lay.key_eye.left &&
+                in_rect(g_lay.key_eye, pt)) {
+                g_ai_key_show = !g_ai_key_show;
+                if (g_models_open) {
+                    g_models_open = false;
+                    g_models_hover = -1;
+                }
+                logf(L"设置：AI 密钥显示方式 = %ls", g_ai_key_show ? L"明文" : L"隐藏");
+                render();
+                return 0;
+            }
             if (g_tab == 1 && g_models_open) {
                 const int mi = models_drop_index(pt);
                 if (mi >= 0) {
@@ -1590,8 +2237,18 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
             }
+            if (id >= ID_CAT_ACTION_BASE) {
+                act_category(cat_action_idx(id), cat_action_act(id));
+                return 0;
+            }
             if (is_input_id(id)) {
                 if (g_focus_id != id) {
+                    if (id == ID_CAT_NAME || id == ID_CAT_EMOJI) {
+                        if (g_cat_sel >= 0 && g_cat_sel < (int)g_cat_list.size()) {
+                            g_cat_orig_name = g_cat_list[(size_t)g_cat_sel].label_zh;
+                            g_cat_orig_emoji = g_cat_list[(size_t)g_cat_sel].emoji;
+                        }
+                    }
                     g_focus_id = id;
                     g_sel_on = false;
                     g_view = 0;
@@ -1945,6 +2602,7 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_press = 0;
             g_hover = 0;
             g_focus_id = 0;
+            g_ai_key_show = false;
             g_last_snap.clear();
             log_line(L"设置窗口：已关闭");
             return 0;
@@ -1958,7 +2616,7 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 void settings_open_tab(int tab) {
     settings_open();
-    if (tab == 1 && g_hwnd && ::IsWindow(g_hwnd)) switch_tab(1);
+    if (tab >= 1 && tab <= 2 && g_hwnd && ::IsWindow(g_hwnd)) switch_tab(tab);
 }
 
 void settings_open() {
@@ -1986,6 +2644,7 @@ void settings_open() {
     }
     g_tab = 0;
     g_focus_id = 0;
+    g_ai_key_show = false;
     g_caret = 0;
     g_sel_anchor = 0;
     g_sel_on = false;
@@ -2001,6 +2660,13 @@ void settings_open() {
     g_unk_icon.clear();
     g_unk_scroll = 0;
     g_unk_hover = -1;
+
+    g_cat_list.clear();
+    g_cat_sel = -1;
+    g_cat_scroll = 0;
+    g_cat_confirm_del = -1;
+    g_cat_orig_name.clear();
+    g_cat_orig_emoji.clear();
     build_layout();
     RECT wa{};
     ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);

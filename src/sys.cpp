@@ -1413,6 +1413,42 @@ bool fetch_icon_master(const std::wstring& src, std::vector<BYTE>& px, int& w, i
         path_join(icon_cache_dir(), std::wstring(kIconCachePrefix) + hash_hex(L"v8|" + src) + L".png");
     if (path_exists(cached) && png_decode(cached, px, w, h)) return true;
 
+    if (src.rfind(L"::", 0) == 0) {
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (FAILED(::SHParseDisplayName(src.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl)
+            return false;
+        HICON hi = nullptr;
+        SHFILEINFOW sfi{};
+        ::SHGetFileInfoW((LPCWSTR)pidl, 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_SYSICONINDEX);
+        if (sfi.iIcon > 0) {
+            IImageList* il = nullptr;
+            if (SUCCEEDED(::SHGetImageList(SHIL_JUMBO, kIID_IImageList, (void**)&il)) && il) {
+                il->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &hi);
+                il->Release();
+            }
+        }
+        if (!hi) {
+            SHFILEINFOW s2{};
+            if (::SHGetFileInfoW((LPCWSTR)pidl, 0, &s2, sizeof(s2),
+                                 SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON) &&
+                s2.hIcon)
+                hi = s2.hIcon;
+        }
+        ::CoTaskMemFree(pidl);
+        if (!hi) return false;
+        std::vector<BYTE> tpx;
+        int tw = 0, th = 0;
+        const bool ok = hicon_to_pixels(hi, 0, tpx, tw, th);
+        ::DestroyIcon(hi);
+        if (!ok || tw <= 0 || th <= 0) return false;
+        if (icon_is_broken_composite(tpx.data(), tw, th)) icon_crop_to_content(tpx, tw, th);
+        px.swap(tpx);
+        w = tw;
+        h = th;
+        png_encode(cached, w, h, px.data());
+        return true;
+    }
+
     if (src.rfind(L"uwp:", 0) == 0) {
         std::vector<BYTE> upx;
         int uw = 0, uh = 0;
@@ -2708,6 +2744,21 @@ bool shell_open(const std::wstring& path) {
         std::wstring(env_no_open) == L"1") {
         logf(L"shell_open：测试钩子 DOCKBOX_NO_OPEN=1，跳过实际打开（%ls）", path.c_str());
         return true;
+    }
+
+    if (path.rfind(L"::", 0) == 0) {
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (FAILED(::SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl)
+            return false;
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_IDLIST;
+        sei.lpVerb = L"open";
+        sei.lpIDList = pidl;
+        sei.nShow = SW_SHOWNORMAL;
+        const BOOL ok = ::ShellExecuteExW(&sei);
+        ::CoTaskMemFree(pidl);
+        return ok != FALSE;
     }
     HINSTANCE r = ::ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return (INT_PTR)r > 32;
