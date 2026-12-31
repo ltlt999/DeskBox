@@ -1,0 +1,34 @@
+#include <windows.h>
+#include "version.h"
+
+APPICON  ICON  "app.ico"
+1        24    "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     DOCKBOX_VER_MAJOR,DOCKBOX_VER_MINOR,DOCKBOX_VER_PATCH,0
+PRODUCTVERSION  DOCKBOX_VER_MAJOR,DOCKBOX_VER_MINOR,DOCKBOX_VER_PATCH,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "DeskBox"
+            VALUE "FileDescription",  "DeskBox 桌面整理面板"
+            VALUE "FileVersion",      DOCKBOX_VERSION_STR
+            VALUE "InternalName",     "DeskBox"
+            VALUE "LegalCopyright",   "免费用于个人用途"
+            VALUE "OriginalFilename", "DeskBox.exe"
+            VALUE "ProductName",      "DeskBox 桌面整理面板"
+            VALUE "ProductVersion",   DOCKBOX_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
